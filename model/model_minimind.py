@@ -4,7 +4,7 @@
 
 from transformers import PretrainedConfig
 
-
+#how to use mHC to reconstruct this project
 class MiniMindConfig(PretrainedConfig):
     model_type = "minimind"
 
@@ -13,7 +13,7 @@ class MiniMindConfig(PretrainedConfig):
             dropout: float = 0.0,
             bos_token_id: int = 1,
             eos_token_id: int = 2,
-            hidden_act: str = 'silu',
+            hidden_act: str = 'silu',  #gelu, relu
             hidden_size: int = 512,
             intermediate_size: int = None,
             max_position_embeddings: int = 32768,
@@ -92,7 +92,7 @@ from typing import Optional, Tuple, List, Union
 from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
-
+#使用的RMS进行归一化而不是LayerNorm，RMS不用计算均值。
 class RMSNorm(torch.nn.Module):
     def __init__(self, dim: int, eps: float = 1e-5):
         super().__init__()
@@ -100,6 +100,7 @@ class RMSNorm(torch.nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def _norm(self, x):
+        #torch.rsqrt返回的是平方根的倒数,shape为(B,S,1),x的shape为(B,S,D)。
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
     def forward(self, x):
@@ -108,6 +109,7 @@ class RMSNorm(torch.nn.Module):
 
 def precompute_freqs_cis(dim: int, end: int = int(32 * 1024), rope_base: float = 1e6,
                          rope_scaling: Optional[dict] = None):
+    #                                         取长度为dim // 2的频率向量
     freqs, attn_factor = 1.0 / (rope_base ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim)), 1.0
     if rope_scaling is not None:
         orig_max, factor, beta_fast, beta_slow, attn_factor = (
@@ -123,6 +125,7 @@ def precompute_freqs_cis(dim: int, end: int = int(32 * 1024), rope_base: float =
 
     t = torch.arange(end, device=freqs.device)
     freqs = torch.outer(t, freqs).float()
+    #freqs的维度是q的一半，所以这里用cat将cos, sin的维度和q对齐
     freqs_cos = torch.cat([torch.cos(freqs), torch.cos(freqs)], dim=-1) * attn_factor
     freqs_sin = torch.cat([torch.sin(freqs), torch.sin(freqs)], dim=-1) * attn_factor
     return freqs_cos, freqs_sin
@@ -130,6 +133,7 @@ def precompute_freqs_cis(dim: int, end: int = int(32 * 1024), rope_base: float =
 
 def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     def rotate_half(x):
+        #相当于直接旋转90度的操作
         return torch.cat((-x[..., x.shape[-1] // 2:], x[..., : x.shape[-1] // 2]), dim=-1)
 
     q_embed = (q * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(q) * sin.unsqueeze(unsqueeze_dim))
@@ -203,7 +207,9 @@ class Attention(nn.Module):
             ).unsqueeze(0).unsqueeze(0)  # scores+mask
 
             if attention_mask is not None:
+                # attention_mask [batch,seq_len] -> [batch, 1, 1, seq_len]
                 extended_attention_mask = attention_mask.unsqueeze(1).unsqueeze(2)
+                #  pad_token的attention_mask中的值为1，需要惩罚
                 extended_attention_mask = (1.0 - extended_attention_mask) * -1e9
                 scores = scores + extended_attention_mask
 
@@ -215,7 +221,7 @@ class Attention(nn.Module):
         output = self.resid_dropout(self.o_proj(output))
         return output, past_kv
 
-
+#前馈层
 class FeedForward(nn.Module):
     def __init__(self, config: MiniMindConfig):
         super().__init__()
@@ -229,9 +235,12 @@ class FeedForward(nn.Module):
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, x):
+        #fused_out = self.gate_up_proj(x)
+        #gate_out, up_out = fused_out.chunk(2, dim=-1)
+        #return self.dropout(self.down_proj(self.act_fn(gate_out) * up_out))
         return self.dropout(self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x)))
 
-
+#router:当前token应该派给哪几个专家
 class MoEGate(nn.Module):
     def __init__(self, config: MiniMindConfig):
         super().__init__()
@@ -245,23 +254,28 @@ class MoEGate(nn.Module):
 
         self.norm_topk_prob = config.norm_topk_prob
         self.gating_dim = config.hidden_size
+        #token的高维向量 [hidden_size,1]
         self.weight = nn.Parameter(torch.empty((self.n_routed_experts, self.gating_dim)))
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
         init.kaiming_uniform_(self.weight, a=math.sqrt(5))
 
+    #hidden_states [bsz, seq_len, hidden_size]
     def forward(self, hidden_states):
         bsz, seq_len, h = hidden_states.shape
         hidden_states = hidden_states.view(-1, h)
+        # hidden_states [bsz * seq_len, hidden_size]  weight [n_experts, hidden_size]  -> 每个token 选择各个专家的logit
         logits = F.linear(hidden_states, self.weight, None)
         if self.scoring_func == 'softmax':
             scores = logits.softmax(dim=-1)
         else:
             raise NotImplementedError(f'insupportable scoring function for MoE gating: {self.scoring_func}')
 
+        # [bsz * seq_len, topk]
         topk_weight, topk_idx = torch.topk(scores, k=self.top_k, dim=-1, sorted=False)
 
+        #对这topk个logit进行归一化
         if self.top_k > 1 and self.norm_topk_prob:
             denominator = topk_weight.sum(dim=-1, keepdim=True) + 1e-20
             topk_weight = topk_weight / denominator
@@ -269,19 +283,29 @@ class MoEGate(nn.Module):
         if self.training and self.alpha > 0.0:
             scores_for_aux = scores
             aux_topk = self.top_k
+            #  [bsz, seq_len * topk]
             topk_idx_for_aux_loss = topk_idx.view(bsz, -1)
+            #按每个句子中的token尽可能分给expert
             if self.seq_aux:
+                #scores_for_seq_aux [bsz, seq_len, 专家数]
                 scores_for_seq_aux = scores_for_aux.view(bsz, seq_len, -1)
+                #每个专家被翻牌多少次
                 ce = torch.zeros(bsz, self.n_routed_experts, device=hidden_states.device)
                 ce.scatter_add_(1, topk_idx_for_aux_loss,
                                 torch.ones(bsz, seq_len * aux_topk, device=hidden_states.device)).div_(
+                    #一个句子总共的任务量平分给每个expert
                     seq_len * aux_topk / self.n_routed_experts)
                 aux_loss = (ce * scores_for_seq_aux.mean(dim=1)).sum(dim=1).mean() * self.alpha
+            #将总共的batch个句子尽可能分给expert
             else:
+                #[bsz * seq_len * topk, n_experts]
                 mask_ce = F.one_hot(topk_idx_for_aux_loss.view(-1), num_classes=self.n_routed_experts)
                 ce = mask_ce.float().mean(0)
+                #越大说明 router越倾向于选择该expert
                 Pi = scores_for_aux.mean(0)
+                #越大说明该expert越经常被使用
                 fi = ce * self.n_routed_experts
+                #要么降低f1(分给其他专家），要么降低pi(router不选这个专家)
                 aux_loss = (Pi * fi).sum() * self.alpha
         else:
             aux_loss = 0
@@ -298,26 +322,36 @@ class MOEFeedForward(nn.Module):
         ])
         self.gate = MoEGate(config)
         if config.n_shared_experts > 0:
+            #共享专家用于处理每个token都需要的通用基础知识,每个token都必须经过
             self.shared_experts = nn.ModuleList([
                 FeedForward(config)
                 for _ in range(config.n_shared_experts)
             ])
 
     def forward(self, x):
+        #x [batch_size, seq_len, hidden_size]
         identity = x
         orig_shape = x.shape
         bsz, seq_len, _ = x.shape
-        # 使用门控机制选择专家
+        # 使用门控机制选择专家 每个token 分给 num_experts_per_tok个专家
+        #topk_idx, topk_weight [bsz*seq_len, top_k]
         topk_idx, topk_weight, aux_loss = self.gate(x)
+        # x [batch_size*seq_len, hidden_size]
         x = x.view(-1, x.shape[-1])
+        #flat_topk_idx [batch_size * seq_len * topk]
         flat_topk_idx = topk_idx.view(-1)
         if self.training:
+            #每个token先复制top_k次，然后送入不同的专家
+            #x [batch_size * seq_len * topk, hidden_size]
             x = x.repeat_interleave(self.config.num_experts_per_tok, dim=0)
             y = torch.empty_like(x, dtype=x.dtype)
             for i, expert in enumerate(self.experts):
+                # y [num_token_i, hidden_size]
                 y[flat_topk_idx == i] = expert(x[flat_topk_idx == i]).to(y.dtype)  # 确保类型一致
+            #y [bsz * seq_len, hidden_size]
             y = (y.view(*topk_weight.shape, -1) * topk_weight.unsqueeze(-1)).sum(dim=1)
             y = y.view(*orig_shape)
+        #推理阶段
         else:
             y = self.moe_infer(x, flat_topk_idx, topk_weight.view(-1, 1)).view(*orig_shape)
         if self.config.n_shared_experts > 0:
@@ -327,11 +361,17 @@ class MOEFeedForward(nn.Module):
         return y
 
     @torch.no_grad()
+    #x [bsz * seq_len, hidden_size]
+    # flat_expert_indices [bsz * seq_len * top_k]  每个token被路由到的专家编号
+    # flat_expert_weights [bsz * seq_len * top_k, 1]  每个专家对应的门控权重
     def moe_infer(self, x, flat_expert_indices, flat_expert_weights):
         expert_cache = torch.zeros_like(x)
         idxs = flat_expert_indices.argsort()
+        #tokens_per_expert[i] : 第i个专家前面累积处理了多少个token
         tokens_per_expert = flat_expert_indices.bincount().cpu().numpy().cumsum(0)
+        #每个专家处理的原来的token id
         token_idxs = idxs // self.config.num_experts_per_tok
+
         # 当tokens_per_expert = [6, 15, 20, 26]，tokens_per_expert.shape[0]即为专家数量（此时为4）
         # 且token_idxs = [3, 7, 19, 21, 24, 25,  4,  5,  6, 10, 11, 12...] 时
         # 意味token_idxs[:6] -> [3, 7, 19, 21, 24, 25]这6个位置属于专家0处理的token（每个token有可能被多个专家处理，这取决于num_experts_per_tok）
@@ -340,14 +380,16 @@ class MOEFeedForward(nn.Module):
             start_idx = 0 if i == 0 else tokens_per_expert[i - 1]
             if start_idx == end_idx:
                 continue
+            #获取该专家的前馈层
             expert = self.experts[i]
-            exp_token_idx = token_idxs[start_idx:end_idx]
+            exp_token_idx = token_idxs[start_idx:end_idx]  #取出当前第i个专家需要处理的所有token
+            #expert_tokens [num_token_i, hidden_size]
             expert_tokens = x[exp_token_idx]
             expert_out = expert(expert_tokens).to(expert_cache.dtype)
-            expert_out.mul_(flat_expert_weights[idxs[start_idx:end_idx]])
+            expert_out.mul_(flat_expert_weights[idxs[start_idx:end_idx]])  #这里的weights [num_token_i, 1]
             expert_cache.scatter_add_(0, exp_token_idx.view(-1, 1).repeat(1, x.shape[-1]), expert_out)
 
-        return expert_cache
+        return expert_cache  #[bsz * seq_len, hidden_size]
 
 
 class MiniMindBlock(nn.Module):
@@ -363,6 +405,7 @@ class MiniMindBlock(nn.Module):
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mlp = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
 
+    #hidden_states [batch_size, seq_len, hidden_size]
     def forward(self, hidden_states, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None):
         residual = hidden_states
         hidden_states, present_key_value = self.self_attn(
@@ -396,15 +439,17 @@ class MiniMindModel(nn.Module):
                 past_key_values: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
                 use_cache: bool = False,
                 **kwargs):
+        #seq_length 在训练阶段是seq_len, 在推理阶段是已经生成的token数量
         batch_size, seq_length = input_ids.shape
         if hasattr(past_key_values, 'layers'): past_key_values = None
         past_key_values = past_key_values or [None] * len(self.layers)
         start_pos = past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
 
+        #hidden_states [batch_size, T, hidden_size]
         hidden_states = self.dropout(self.embed_tokens(input_ids))
 
         position_embeddings = (
-            self.freqs_cos[start_pos:start_pos + seq_length],
+            self.freqs_cos[start_pos:start_pos + seq_length],  #[T, head_size]
             self.freqs_sin[start_pos:start_pos + seq_length]
         )
 
@@ -454,6 +499,7 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
             use_cache=use_cache,
             **args
         )
+        #训练时由于是并行预测下一个token,必须保留全部的T个位置
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         logits = self.lm_head(hidden_states[:, slice_indices, :])
         output = CausalLMOutputWithPast(logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)

@@ -142,7 +142,7 @@ if __name__ == "__main__":
         if 'lora' in name:
             param.requires_grad = True
             lora_params.append(param)
-        else:
+        else:#不进行反向传播更新
             param.requires_grad = False
     
     # ========== 6. 定义数据和优化器 ==========

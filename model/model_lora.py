@@ -36,6 +36,7 @@ def load_lora(model, path):
     state_dict = torch.load(path, map_location=model.device)
     for name, module in model.named_modules():
         if hasattr(module, 'lora'):
+            # replace用于隐掉{name}.lora, 因为下面是module.lora进行load
             lora_state = {k.replace(f'{name}.lora.', ''): v for k, v in state_dict.items() if f'{name}.lora.' in k}
             module.lora.load_state_dict(lora_state)
 

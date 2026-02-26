@@ -26,12 +26,12 @@ def train_tokenizer():
     tokenizer = Tokenizer(models.BPE())
     tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
 
-    # 定义特殊token
+    # 定义特殊token(不参与BPE 合并字符成新的词汇的这一过程)
     special_tokens = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
 
     # 设置训练器并添加特殊token
     trainer = trainers.BpeTrainer(
-        vocab_size=6400,
+        vocab_size=6400,    #最终词汇表的大小
         special_tokens=special_tokens,  # 确保这三个token被包含
         show_progress=True,
         initial_alphabet=pre_tokenizers.ByteLevel.alphabet()
@@ -40,7 +40,7 @@ def train_tokenizer():
     # 读取文本数据
     texts = read_texts_from_jsonl(data_path)
 
-    # 训练tokenizer
+    # 训练tokenizer(和yield相对应：流式读取)
     tokenizer.train_from_iterator(texts, trainer=trainer)
 
     # 设置解码器
@@ -122,7 +122,7 @@ def eval_tokenizer():
     ]
     new_prompt = tokenizer.apply_chat_template(
         messages,
-        tokenize=False
+        tokenize=False  #返回拼接好的纯文本字符串，而不是token_id。
     )
     print(new_prompt)
 

@@ -28,7 +28,9 @@ def distillation_loss(student_logits, teacher_logits, temperature=1.0, reduction
     student_log_probs = F.log_softmax(student_logits / temperature, dim=-1)
 
     kl = F.kl_div(
+        #对应logQ(x)
         student_log_probs,
+        #对应P(x)
         teacher_probs,
         reduction=reduction
     )

@@ -23,16 +23,21 @@ warnings.filterwarnings('ignore')
 def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
     loss_fct = nn.CrossEntropyLoss(reduction='none')
     start_time = time.time()
+
     for step, (X, Y, loss_mask) in enumerate(loader, start=start_step + 1):
         X = X.to(args.device)
         Y = Y.to(args.device)
         loss_mask = loss_mask.to(args.device)
+
         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate)
+
         for param_group in optimizer.param_groups:
             param_group['lr'] = lr
 
         with autocast_ctx:
-            res = model(X)
+            res = model(X)  #res.logits: [batch_size, seq_len, vocab_size]
+
+            #计算res和实际标签的损失
             loss = loss_fct(
                 res.logits.view(-1, res.logits.size(-1)),
                 Y.view(-1)
@@ -124,9 +129,10 @@ if __name__ == "__main__":
     # ========== 4. 配wandb ==========
     wandb = None
     if args.use_wandb and is_main_process():
-        import swanlab as wandb
-        wandb_id = ckp_data.get('wandb_id') if ckp_data else None
-        resume = 'must' if wandb_id else None
+        import wandb
+        wandb.login(key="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")
+        wandb_id = ckp_data.get('wandb_id') if ckp_data else wandb.util.generate_id()
+        resume = 'must' if wandb_id else 'allow'
         wandb_run_name = f"MiniMind-Pretrain-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LearningRate-{args.learning_rate}"
         wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
     

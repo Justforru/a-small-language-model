@@ -125,10 +125,11 @@ if __name__ == "__main__":
     # ========== 4. 配wandb ==========
     wandb = None
     if args.use_wandb and is_main_process():
-        import swanlab as wandb
-        wandb_id = ckp_data.get('wandb_id') if ckp_data else None
-        resume = 'must' if wandb_id else None
-        wandb_run_name = f"MiniMind-Full-SFT-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LearningRate-{args.learning_rate}"
+        import wandb
+        wandb.login(key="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")
+        wandb_id = ckp_data.get('wandb_id') if ckp_data else wandb.util.generate_id()
+        resume = 'must' if wandb_id else 'allow'
+        wandb_run_name = f"MiniMind-Pretrain-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LearningRate-{args.learning_rate}"
         wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
     
     # ========== 5. 定义模型、数据、优化器 ==========
